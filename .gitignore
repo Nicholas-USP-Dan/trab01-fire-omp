@@ -2,3 +2,6 @@ fire_omp
 fire_seq
 bench/tmp/
 bench/.venv/
+fire_mpi_omp
+rascunho_mpi
+entrega_trab02_*.zip
