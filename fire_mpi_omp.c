@@ -9,8 +9,14 @@
  *     umidade, aplica os focos e constrói o mapa de ativação, exatamente como
  *     na versão sequencial do Trabalho 1 (a geração com rand_r é sequencial).
  *   - A matriz é decomposta em blocos contíguos de linhas, um por processo.
- *     Cada processo guarda, além das suas linhas, uma linha fantasma acima e
- *     outra abaixo nas matrizes de estado (vizinhança de Moore).
+ *     Cada processo guarda o seu bloco com uma moldura de células fantasmas:
+ *     uma linha acima e outra abaixo (recebidas dos vizinhos) e uma coluna
+ *     de cada lado (sempre "não combustível"), o que elimina os testes de
+ *     limite no cálculo e permite vetorizá-lo. Estado e tempo são guardados
+ *     em unsigned char. Os pesos dos 8 vizinhos e o fator
+ *     fator_combustivel * (100 - umidade) de cada célula são pré-calculados.
+ *   - As células de cada zona de contenção ficam em listas por passo de
+ *     ativação, de modo que cada passo só percorre as células que ativa.
  *   - A cada passo: ativação das zonas, troca das linhas de borda com os
  *     vizinhos (MPI_Sendrecv), cálculo do próximo estado (omp for + simd com
  *     reduções), um único MPI_Allreduce com {novas ignições, células em
@@ -94,31 +100,38 @@ typedef struct
     int *proximo_tempo;  // tempo de queima calculado para o próximo passo
 } Floresta;
 
-// Bloco de linhas de um processo.
+// Bloco de linhas de um processo, com moldura de células fantasmas.
 //
-// cobertura, umidade, ativacao, tempo_atual e proximo_tempo têm n_linhas * C
-// posições: a linha local lr (0 <= lr < n_linhas) começa em lr * C.
+// Todos os vetores do bloco têm (n_linhas + 2) * W posições, com W = C + 2.
+// A linha local 0 e a linha n_linhas + 1 são as linhas fantasmas de cima e
+// de baixo; a coluna local 0 e a coluna C + 1 são as colunas fantasmas da
+// esquerda e da direita. A célula da linha local lr (0 <= lr < n_linhas) e
+// coluna c fica, portanto, em (lr + 1) * W + (c + 1).
 //
-// estado_atual e proximo_estado têm (n_linhas + 2) * C posições: a linha 0 é
-// a linha fantasma de cima, as linhas 1..n_linhas são as linhas do processo e
-// a linha n_linhas + 1 é a linha fantasma de baixo. A linha local lr fica,
-// portanto, em (lr + 1) * C.
+// As linhas fantasmas recebem, a cada passo, as linhas de borda dos processos
+// vizinhos; nas bordas da matriz global permanecem como "não combustível".
+// As colunas fantasmas nunca são escritas e também permanecem "não
+// combustível". Assim, um vizinho fora da matriz nunca contribui para o
+// potencial (como exige a especificação) e o cálculo não precisa testar
+// limites, o que permite vetorizá-lo.
 //
-// Nas bordas da matriz global as linhas fantasmas permanecem como
-// "não combustível" durante toda a simulação, de modo que um vizinho fora da
-// matriz nunca contribui para o potencial, como exige a especificação.
+// Estado e tempo usam unsigned char (valores de 0 a 4): 4x menos memória
+// lida e escrita por passo do que com int, e mensagens de borda 4x menores.
 typedef struct
 {
-    int n_linhas;        // número de linhas deste processo
-    int linha_inicial;   // linha global da primeira linha deste processo
-    long long n_celulas; // n_linhas * C
-    int *cobertura;
-    int *umidade;
-    int *ativacao;
-    int *estado_atual;
-    int *proximo_estado;
-    int *tempo_atual;
-    int *proximo_tempo;
+    int n_linhas;      // número de linhas deste processo
+    int linha_inicial; // linha global da primeira linha deste processo
+    int W;             // largura com as colunas fantasmas: C + 2
+    unsigned char *estado_atual;
+    unsigned char *proximo_estado;
+    unsigned char *tempo_atual;
+    unsigned char *proximo_tempo;
+    unsigned char *tempo_ignicao; // 2 (veg. rasteira), 4 (floresta) ou 0 (não combustível)
+    short *k;                     // fator_combustivel * (100 - umidade), constante na simulação
+    // Listas de ativação: as células ativadas no passo p são
+    // ativ_celulas[ativ_inicio[p]] .. ativ_celulas[ativ_inicio[p + 1] - 1].
+    int *ativ_inicio;  // P + 1 posições
+    int *ativ_celulas; // índices (com moldura) das células de alguma zona
 } Bloco;
 
 // Resultados calculados durante/depois da simulação.
@@ -513,37 +526,38 @@ void dividir_linhas(int L, int n, int rank, int *n_linhas, int *linha_inicial)
 
 void liberar_bloco(Bloco *bloco)
 {
-    free(bloco->cobertura);
-    free(bloco->umidade);
-    free(bloco->ativacao);
     free(bloco->estado_atual);
     free(bloco->proximo_estado);
     free(bloco->tempo_atual);
     free(bloco->proximo_tempo);
+    free(bloco->tempo_ignicao);
+    free(bloco->k);
+    free(bloco->ativ_inicio);
+    free(bloco->ativ_celulas);
 
     memset(bloco, 0, sizeof(*bloco));
 }
 
 int alocar_bloco(const Configuracao *configuracao, Bloco *bloco)
 {
-    long long C = configuracao->C;
-    size_t celulas = (size_t)bloco->n_celulas;
-    size_t celulas_com_fantasmas = (size_t)(bloco->n_linhas + 2) * (size_t)C;
+    bloco->W = configuracao->C + 2;
+    size_t celulas = (size_t)(bloco->n_linhas + 2) * (size_t)bloco->W;
 
-    bloco->cobertura = malloc(celulas * sizeof(int));
-    bloco->umidade = malloc(celulas * sizeof(int));
-    bloco->ativacao = malloc(celulas * sizeof(int));
-    bloco->tempo_atual = malloc(celulas * sizeof(int));
-    bloco->proximo_tempo = malloc(celulas * sizeof(int));
+    // calloc: toda a moldura começa como "não combustível" (0), com tempo 0
+    // e k 0, e nunca é escrita pelo cálculo dos passos.
+    bloco->estado_atual = calloc(celulas, 1);
+    bloco->proximo_estado = calloc(celulas, 1);
+    bloco->tempo_atual = calloc(celulas, 1);
+    bloco->proximo_tempo = calloc(celulas, 1);
+    bloco->tempo_ignicao = calloc(celulas, 1);
+    bloco->k = calloc(celulas, sizeof(short));
+    bloco->ativ_inicio = calloc((size_t)configuracao->P + 1, sizeof(int));
+    bloco->ativ_celulas = NULL;
 
-    // calloc: as linhas fantasmas começam como "não combustível" (0)
-    bloco->estado_atual = calloc(celulas_com_fantasmas, sizeof(int));
-    bloco->proximo_estado = calloc(celulas_com_fantasmas, sizeof(int));
-
-    if (bloco->cobertura == NULL || bloco->umidade == NULL ||
-        bloco->ativacao == NULL || bloco->tempo_atual == NULL ||
-        bloco->proximo_tempo == NULL || bloco->estado_atual == NULL ||
-        bloco->proximo_estado == NULL)
+    if (bloco->estado_atual == NULL || bloco->proximo_estado == NULL ||
+        bloco->tempo_atual == NULL || bloco->proximo_tempo == NULL ||
+        bloco->tempo_ignicao == NULL || bloco->k == NULL ||
+        bloco->ativ_inicio == NULL)
     {
         liberar_bloco(bloco);
         return 0;
@@ -552,84 +566,102 @@ int alocar_bloco(const Configuracao *configuracao, Bloco *bloco)
     return 1;
 }
 
+// Converte as linhas recebidas do raiz (int, sem moldura, n_linhas * C
+// posições) para o formato do bloco e monta as listas de ativação.
+// Executada antes do trecho cronometrado. Retorna 0 em falha de alocação.
+int montar_bloco(const Configuracao *configuracao, Bloco *bloco,
+                 const int *cobertura, const int *umidade, const int *ativacao,
+                 const int *estado, const int *tempo)
+{
+    const int C = configuracao->C;
+    const int P = configuracao->P;
+    const int W = bloco->W;
+    int total_ativacoes = 0;
+
+    // Valores por célula. k e tempo_ignicao substituem cobertura e umidade:
+    // I = floor(S * fator * (100 - umidade) / 100) = floor(S * k / 100).
+    for (int lr = 0; lr < bloco->n_linhas; lr++)
+    {
+        for (int c = 0; c < C; c++)
+        {
+            long long i = (long long)lr * C + c;       // sem moldura
+            long long b = (long long)(lr + 1) * W + c + 1; // com moldura
+            int cob = cobertura[i];
+
+            bloco->estado_atual[b] = (unsigned char)estado[i];
+            bloco->tempo_atual[b] = (unsigned char)tempo[i];
+            bloco->k[b] = (short)(fator_combustivel[cob] * (100 - umidade[i]));
+            bloco->tempo_ignicao[b] = (cob == VEG_RASTEIRA) ? 2 : (cob == FLORESTA) ? 4 : 0;
+
+            // Contagem por passo (ordenação por contagem).
+            if (ativacao[i] >= 0)
+            {
+                bloco->ativ_inicio[ativacao[i] + 1]++;
+                total_ativacoes++;
+            }
+        }
+    }
+
+    for (int p = 0; p < P; p++)
+        bloco->ativ_inicio[p + 1] += bloco->ativ_inicio[p];
+
+    // O mapa de ativação já guarda o menor passo das zonas sobrepostas, então
+    // cada célula aparece em uma única lista: não há escrita concorrente.
+    bloco->ativ_celulas = malloc((size_t)(total_ativacoes > 0 ? total_ativacoes : 1) * sizeof(int));
+    int *proxima = malloc((size_t)(P > 0 ? P : 1) * sizeof(int));
+
+    if (bloco->ativ_celulas == NULL || proxima == NULL)
+    {
+        free(proxima);
+        return 0;
+    }
+
+    for (int p = 0; p < P; p++)
+        proxima[p] = bloco->ativ_inicio[p];
+
+    for (int lr = 0; lr < bloco->n_linhas; lr++)
+    {
+        for (int c = 0; c < C; c++)
+        {
+            int passo = ativacao[(long long)lr * C + c];
+            if (passo >= 0)
+                bloco->ativ_celulas[proxima[passo]++] = (lr + 1) * W + c + 1;
+        }
+    }
+
+    free(proxima);
+    return 1;
+}
+
 /* ======================================================================
  * Simulação distribuída
  * ====================================================================== */
-
-// Potencial de ignição da célula (linha local lr, coluna) do bloco.
-// Os vizinhos de cima/baixo das linhas extremas do bloco são lidos das linhas
-// fantasmas, que contêm as linhas dos processos vizinhos (ou "não
-// combustível" nas bordas da matriz global).
-static inline int calcular_potencial_ignicao(int lr, int coluna,
-                                             const Configuracao *configuracao,
-                                             const Bloco *bloco)
-{
-    const int C = configuracao->C;
-    int S = 0;
-
-    // Somamos apenas as contribuições dos 8 vizinhos de Moore que estão
-    // ESTADO_EM_CHAMAS no estado_atual
-    for (int k = 0; k < 8; k++)
-    {
-        int coluna_vizinho = coluna + dc[k];
-
-        if (coluna_vizinho < 0 || coluna_vizinho >= C)
-            continue;
-
-        // +1 por causa da linha fantasma de cima
-        long long indice_vizinho = (long long)(lr + 1 + dr[k]) * C + coluna_vizinho;
-
-        if (bloco->estado_atual[indice_vizinho] != ESTADO_EM_CHAMAS)
-            continue;
-
-        // Sentido de propagação, do vizinho para a célula avaliada
-        int prop_linha = -dr[k];
-        int prop_coluna = -dc[k];
-
-        int abs_prop_linha = prop_linha < 0 ? -prop_linha : prop_linha;
-        int abs_prop_coluna = prop_coluna < 0 ? -prop_coluna : prop_coluna;
-
-        // Ortogonal = 10; diagonal = 7.
-        int P_basico = (abs_prop_linha + abs_prop_coluna == 1) ? 10 : 7;
-
-        // Alinhamento entre a direção de propagação e o vento.
-        int A = prop_linha * configuracao->vento_linha + prop_coluna * configuracao->vento_coluna;
-        int P_v = P_basico + configuracao->V * A;
-
-        if (P_v < 1)
-            P_v = 1;
-
-        S += P_v;
-    }
-
-    long long i = (long long)lr * C + coluna;
-    int I = (S * fator_combustivel[bloco->cobertura[i]] * (100 - bloco->umidade[i])) / 100;
-
-    return I;
-}
 
 // Troca das linhas de borda com os vizinhos de cima e de baixo.
 // Os dois MPI_Sendrecv são deslocamentos ("shifts") executados por todos os
 // processos ao mesmo tempo, então não há serialização em cadeia nem deadlock.
 // Nas bordas da matriz o vizinho é MPI_PROC_NULL e nada é transferido, o que
 // mantém as linhas fantasmas externas como "não combustível".
-void trocar_bordas(const Bloco *bloco, int C, int acima, int abaixo,
-                   MPI_Datatype tipo_linha, MPI_Comm comm)
+// Cada mensagem é uma linha inteira de W bytes, incluindo as colunas
+// fantasmas (sempre 0), para que os cantos da moldura também fiquem em 0.
+void trocar_bordas(const Bloco *bloco, int acima, int abaixo, MPI_Comm comm)
 {
-    int *estado = bloco->estado_atual;
-    int *primeira_linha = estado + C;
-    int *ultima_linha = estado + (long long)bloco->n_linhas * C;
-    int *fantasma_cima = estado;
-    int *fantasma_baixo = estado + (long long)(bloco->n_linhas + 1) * C;
+    const int W = bloco->W;
+    unsigned char *estado = bloco->estado_atual;
+
+    unsigned char *primeira_linha = estado + W;
+    unsigned char *ultima_linha = estado + (long long)bloco->n_linhas * W;
+    unsigned char *fantasma_cima = estado;
+    unsigned char *fantasma_baixo = estado + (long long)(bloco->n_linhas + 1) * W;
 
     // Envia a primeira linha para cima; recebe a fantasma de baixo de baixo.
-    MPI_Sendrecv(primeira_linha, 1, tipo_linha, acima, 0,
-                 fantasma_baixo, 1, tipo_linha, abaixo, 0,
+    MPI_Sendrecv(primeira_linha, W, MPI_UNSIGNED_CHAR, acima, 0,
+                 fantasma_baixo, W, MPI_UNSIGNED_CHAR, abaixo, 0,
                  comm, MPI_STATUS_IGNORE);
 
     // Envia a última linha para baixo; recebe a fantasma de cima de cima.
-    MPI_Sendrecv(ultima_linha, 1, tipo_linha, abaixo, 1,
-                 fantasma_cima, 1, tipo_linha, acima, 1,
+    MPI_Sendrecv(ultima_linha, W, MPI_UNSIGNED_CHAR, abaixo, 1,
+                 fantasma_cima, W, MPI_UNSIGNED_CHAR, acima, 1,
                  comm, MPI_STATUS_IGNORE);
 }
 
@@ -643,8 +675,7 @@ void reduzir_contadores(const long long locais[2], long long globais[2], MPI_Com
 }
 
 void simular(const Configuracao *configuracao, Bloco *bloco, Resultados *resultado,
-             int existe_fogo_inicial, int acima, int abaixo,
-             MPI_Datatype tipo_linha, MPI_Comm comm)
+             int existe_fogo_inicial, int acima, int abaixo, MPI_Comm comm)
 {
     resultado->passos = 0;
     resultado->total_ignicoes = 0;
@@ -658,8 +689,30 @@ void simular(const Configuracao *configuracao, Bloco *bloco, Resultados *resulta
 
     const int C = configuracao->C;
     const int P = configuracao->P;
+    const int W = bloco->W;
     const int n_linhas = bloco->n_linhas;
-    const long long n_celulas = bloco->n_celulas;
+    const int LIMIAR = configuracao->LIMIAR;
+
+    // Peso de cada vizinho de Moore. Depende apenas da posição do vizinho e
+    // do vento (constantes), então é calculado uma única vez, aqui.
+    int peso[8];
+    for (int k = 0; k < 8; k++)
+    {
+        // Sentido de propagação, do vizinho para a célula avaliada
+        int prop_linha = -dr[k];
+        int prop_coluna = -dc[k];
+        int abs_prop_linha = prop_linha < 0 ? -prop_linha : prop_linha;
+        int abs_prop_coluna = prop_coluna < 0 ? -prop_coluna : prop_coluna;
+
+        // Ortogonal = 10; diagonal = 7.
+        int P_basico = (abs_prop_linha + abs_prop_coluna == 1) ? 10 : 7;
+
+        // Alinhamento entre a direção de propagação e o vento.
+        int A = prop_linha * configuracao->vento_linha + prop_coluna * configuracao->vento_coluna;
+        int P_v = P_basico + configuracao->V * A;
+
+        peso[k] = P_v < 1 ? 1 : P_v;
+    }
 
     int continuar = 1;
     long long novas_ignicoes = 0;
@@ -669,22 +722,32 @@ void simular(const Configuracao *configuracao, Bloco *bloco, Resultados *resulta
     // As chamadas MPI são feitas apenas pela thread master (MPI_THREAD_FUNNELED),
     // sempre seguidas de barreira explícita, pois omp master não tem barreira.
 #pragma omp parallel num_threads(configuracao->T) default(none) \
-    shared(configuracao, bloco, resultado, continuar, novas_ignicoes, chamas_proximo, \
-           C, P, n_linhas, n_celulas, acima, abaixo, tipo_linha, comm)
+    shared(bloco, resultado, continuar, novas_ignicoes, chamas_proximo, peso, \
+           C, P, W, n_linhas, LIMIAR, acima, abaixo, comm)
     {
+        // Pesos em variáveis privadas
+        const int w0 = peso[0], w1 = peso[1], w2 = peso[2], w3 = peso[3];
+        const int w4 = peso[4], w5 = peso[5], w6 = peso[6], w7 = peso[7];
+
         for (int p = 0; p < P && continuar; p++)
         {
-            // PASSO 1 — ativação das zonas (somente nas linhas do processo).
-            // Cada iteração escreve apenas na própria célula; a barreira
-            // implícita do omp for separa a ativação da atualização.
-#pragma omp for schedule(runtime)
-            for (long long i = 0; i < n_celulas; i++)
+            // PASSO 1 — ativação das zonas do passo p.
+            // Percorre apenas as células cuja ativação é p (lista montada
+            // antes da simulação), em vez de todas as células do bloco.
+            // Cada célula aparece uma única vez na lista, então as escritas
+            // não se sobrepõem; a barreira implícita do omp for separa a
+            // ativação da troca de bordas e da atualização.
+            const int ini = bloco->ativ_inicio[p];
+            const int fim = bloco->ativ_inicio[p + 1];
+            unsigned char *estado_ativ = bloco->estado_atual;
+            const int *celulas = bloco->ativ_celulas;
+
+#pragma omp for simd schedule(runtime)
+            for (int q = ini; q < fim; q++)
             {
-                if (bloco->ativacao[i] == p &&
-                    bloco->estado_atual[C + i] == ESTADO_INTACTA)
-                {
-                    bloco->estado_atual[C + i] = ESTADO_CONTENCAO;
-                }
+                int i = celulas[q];
+                if (estado_ativ[i] == ESTADO_INTACTA)
+                    estado_ativ[i] = ESTADO_CONTENCAO;
             }
 
             // Troca das linhas de borda e zeragem dos acumuladores.
@@ -693,7 +756,7 @@ void simular(const Configuracao *configuracao, Bloco *bloco, Resultados *resulta
             // depois dela para que as fantasmas reflitam o estado completo.
 #pragma omp master
             {
-                trocar_bordas(bloco, C, acima, abaixo, tipo_linha, comm);
+                trocar_bordas(bloco, acima, abaixo, comm);
                 novas_ignicoes = 0;
                 chamas_proximo = 0;
             }
@@ -704,46 +767,57 @@ void simular(const Configuracao *configuracao, Bloco *bloco, Resultados *resulta
             // percurso das colunas. Leituras só em estado_atual/tempo_atual e
             // escritas só em proximo_estado/proximo_tempo, na própria célula.
 #pragma omp for schedule(runtime) reduction(+ : novas_ignicoes, chamas_proximo)
-            for (int lr = 0; lr < n_linhas; lr++)
+            for (int lr = 1; lr <= n_linhas; lr++)
             {
-                long long novas_ignicoes_linha = 0;
-                long long chamas_linha = 0;
+                const long long base = (long long)lr * W;
+                const unsigned char *restrict e = bloco->estado_atual + base;
+                const unsigned char *restrict t = bloco->tempo_atual + base;
+                const unsigned char *restrict g = bloco->tempo_ignicao + base;
+                const short *restrict kl = bloco->k + base;
+                unsigned char *restrict ne = bloco->proximo_estado + base;
+                unsigned char *restrict nt = bloco->proximo_tempo + base;
+
+                int novas_ignicoes_linha = 0;
+                int chamas_linha = 0;
 
 #pragma omp simd reduction(+ : novas_ignicoes_linha, chamas_linha)
-                for (int coluna = 0; coluna < C; coluna++)
+                for (int c = 1; c <= C; c++)
                 {
-                    long long i = (long long)lr * C + coluna; // sem fantasmas
-                    long long e = i + C;                      // com fantasmas
-                    int estado = bloco->estado_atual[e];
-                    int proximo = estado;
-                    int tempo = 0;
+                    // S = soma dos pesos dos vizinhos de Moore em chamas,
+                    // na ordem de dr/dc: NO, N, NE, O, L, SO, S, SE.
+                    int S = (e[c - W - 1] == ESTADO_EM_CHAMAS) * w0 +
+                            (e[c - W] == ESTADO_EM_CHAMAS) * w1 +
+                            (e[c - W + 1] == ESTADO_EM_CHAMAS) * w2 +
+                            (e[c - 1] == ESTADO_EM_CHAMAS) * w3 +
+                            (e[c + 1] == ESTADO_EM_CHAMAS) * w4 +
+                            (e[c + W - 1] == ESTADO_EM_CHAMAS) * w5 +
+                            (e[c + W] == ESTADO_EM_CHAMAS) * w6 +
+                            (e[c + W + 1] == ESTADO_EM_CHAMAS) * w7;
 
-                    if (estado == ESTADO_INTACTA)
-                    {
-                        int I = calcular_potencial_ignicao(lr, coluna, configuracao, bloco);
+                    // I = floor(S * fator * (100 - umidade) / 100)
+                    int I = (S * kl[c]) / 100;
 
-                        if (I >= configuracao->LIMIAR)
-                        {
-                            proximo = ESTADO_EM_CHAMAS;
-                            tempo = (bloco->cobertura[i] == VEG_RASTEIRA) ? 2 : 4;
-                            novas_ignicoes_linha++;
-                        }
-                    }
-                    else if (estado == ESTADO_EM_CHAMAS)
-                    {
-                        tempo = bloco->tempo_atual[i] - 1;
+                    int estado = e[c];
+                    int tempo = t[c];
+                    int em_chamas = (estado == ESTADO_EM_CHAMAS);
 
-                        if (tempo == 0)
-                            proximo = ESTADO_QUEIMADA;
-                    }
-                    // não combustível, queimada e contenção não mudam e têm
-                    // tempo 0
+                    // Intacta com I >= LIMIAR entra em chamas; em chamas com
+                    // tempo 1 passa a queimada; os demais estados não mudam.
+                    int ignicao = (estado == ESTADO_INTACTA) & (I >= LIMIAR);
+                    int apaga = em_chamas & (tempo == 1);
 
-                    bloco->proximo_estado[e] = proximo;
-                    bloco->proximo_tempo[i] = tempo;
+                    int proximo = ignicao ? ESTADO_EM_CHAMAS
+                                          : (apaga ? ESTADO_QUEIMADA : estado);
 
-                    if (proximo == ESTADO_EM_CHAMAS)
-                        chamas_linha++;
+                    // Tempo: 2/4 na ignição, tempo - 1 em chamas (0 ao
+                    // queimar), 0 nos demais estados.
+                    int proximo_t = ignicao ? g[c] : (em_chamas ? tempo - 1 : 0);
+
+                    ne[c] = (unsigned char)proximo;
+                    nt[c] = (unsigned char)proximo_t;
+
+                    novas_ignicoes_linha += ignicao;
+                    chamas_linha += (proximo == ESTADO_EM_CHAMAS);
                 }
 
                 novas_ignicoes += novas_ignicoes_linha;
@@ -758,7 +832,6 @@ void simular(const Configuracao *configuracao, Bloco *bloco, Resultados *resulta
             {
                 long long locais[2] = {novas_ignicoes, chamas_proximo};
                 long long globais[2];
-
                 reduzir_contadores(locais, globais, comm);
 
                 resultado->total_ignicoes += globais[0];
@@ -771,11 +844,11 @@ void simular(const Configuracao *configuracao, Bloco *bloco, Resultados *resulta
                 }
 
                 // Troca segura dos buffers: apenas permuta de ponteiros.
-                int *temp_estado = bloco->estado_atual;
+                unsigned char *temp_estado = bloco->estado_atual;
                 bloco->estado_atual = bloco->proximo_estado;
                 bloco->proximo_estado = temp_estado;
 
-                int *temp_tempo = bloco->tempo_atual;
+                unsigned char *temp_tempo = bloco->tempo_atual;
                 bloco->tempo_atual = bloco->proximo_tempo;
                 bloco->proximo_tempo = temp_tempo;
 
@@ -977,9 +1050,22 @@ int main(int argc, char *argv[])
     Bloco bloco = {0};
     bloco.n_linhas = contagens[rank];
     bloco.linha_inicial = deslocamentos[rank];
-    bloco.n_celulas = (long long)bloco.n_linhas * configuracao.C;
+
+    // Buffers temporários (int, sem moldura) para receber as linhas do raiz:
+    // cobertura, umidade, ativação, estado e tempo. Os dois últimos são
+    // reaproveitados no final para a coleta do estado e do tempo.
+    enum { M_COBERTURA, M_UMIDADE, M_ATIVACAO, M_ESTADO, M_TEMPO, N_MATRIZES };
+    int *linhas[N_MATRIZES] = {NULL};
+    size_t celulas_locais = (size_t)bloco.n_linhas * (size_t)configuracao.C;
 
     int alocou = alocar_bloco(&configuracao, &bloco);
+    for (int m = 0; m < N_MATRIZES; m++)
+    {
+        linhas[m] = malloc(celulas_locais * sizeof(int));
+        if (linhas[m] == NULL)
+            alocou = 0;
+    }
+
     int todos_alocaram;
     MPI_Allreduce(&alocou, &todos_alocaram, 1, MPI_INT, MPI_LAND, comm);
 
@@ -988,6 +1074,8 @@ int main(int argc, char *argv[])
         if (rank == RAIZ)
             fprintf(stderr, "Erro ao alocar memória.\n");
 
+        for (int m = 0; m < N_MATRIZES; m++)
+            free(linhas[m]);
         liberar_bloco(&bloco);
         liberar_floresta(&floresta);
         free(contagens);
@@ -1002,17 +1090,42 @@ int main(int argc, char *argv[])
     int abaixo = (rank < n_ativos - 1) ? rank + 1 : MPI_PROC_NULL;
 
     // ---- Distribuição das matrizes ---------------------------------------
-    // O estado é recebido a partir da segunda linha local (após a fantasma).
-    MPI_Scatterv(floresta.cobertura, contagens, deslocamentos, tipo_linha,
-                 bloco.cobertura, bloco.n_linhas, tipo_linha, RAIZ, comm);
-    MPI_Scatterv(floresta.umidade, contagens, deslocamentos, tipo_linha,
-                 bloco.umidade, bloco.n_linhas, tipo_linha, RAIZ, comm);
-    MPI_Scatterv(floresta.ativacao, contagens, deslocamentos, tipo_linha,
-                 bloco.ativacao, bloco.n_linhas, tipo_linha, RAIZ, comm);
-    MPI_Scatterv(floresta.estado_atual, contagens, deslocamentos, tipo_linha,
-                 bloco.estado_atual + configuracao.C, bloco.n_linhas, tipo_linha, RAIZ, comm);
-    MPI_Scatterv(floresta.tempo_atual, contagens, deslocamentos, tipo_linha,
-                 bloco.tempo_atual, bloco.n_linhas, tipo_linha, RAIZ, comm);
+    // O raiz envia a cada processo as suas linhas de cada matriz; cada
+    // processo as converte para o formato do bloco (com moldura, estado e
+    // tempo em unsigned char, k e tempo de ignição pré-calculados) e monta as
+    // listas de ativação por passo.
+    int *matrizes_raiz[N_MATRIZES] = {floresta.cobertura, floresta.umidade, floresta.ativacao,
+                                      floresta.estado_atual, floresta.tempo_atual};
+    for (int m = 0; m < N_MATRIZES; m++)
+        MPI_Scatterv(matrizes_raiz[m], contagens, deslocamentos, tipo_linha,
+                     linhas[m], bloco.n_linhas, tipo_linha, RAIZ, comm);
+
+    int montou = montar_bloco(&configuracao, &bloco, linhas[M_COBERTURA], linhas[M_UMIDADE],
+                              linhas[M_ATIVACAO], linhas[M_ESTADO], linhas[M_TEMPO]);
+    int todos_montaram;
+    MPI_Allreduce(&montou, &todos_montaram, 1, MPI_INT, MPI_LAND, comm);
+
+    if (!todos_montaram)
+    {
+        if (rank == RAIZ)
+            fprintf(stderr, "Erro ao alocar memória.\n");
+
+        for (int m = 0; m < N_MATRIZES; m++)
+            free(linhas[m]);
+        liberar_bloco(&bloco);
+        liberar_floresta(&floresta);
+        free(contagens);
+        free(deslocamentos);
+        MPI_Type_free(&tipo_linha);
+        MPI_Comm_free(&comm);
+        MPI_Finalize();
+        return 1;
+    }
+
+    free(linhas[M_COBERTURA]);
+    free(linhas[M_UMIDADE]);
+    free(linhas[M_ATIVACAO]);
+    linhas[M_COBERTURA] = linhas[M_UMIDADE] = linhas[M_ATIVACAO] = NULL;
 
     // ---- Simulação (trecho cronometrado) ---------------------------------
     // A barreira alinha o início em todos os processos; o tempo reportado é
@@ -1021,16 +1134,32 @@ int main(int argc, char *argv[])
     double inicio = omp_get_wtime();
 
     simular(&configuracao, &bloco, &resultado, existe_fogo_inicial,
-            acima, abaixo, tipo_linha, comm);
+            acima, abaixo, comm);
 
     double tempo_local = omp_get_wtime() - inicio;
     MPI_Reduce(&tempo_local, &resultado.tempo, 1, MPI_DOUBLE, MPI_MAX, RAIZ, comm);
 
     // ---- Coleta e resultados no raiz (fora do trecho cronometrado) -------
-    MPI_Gatherv(bloco.estado_atual + configuracao.C, bloco.n_linhas, tipo_linha,
+    // Copia as células próprias (sem moldura) de volta para int e as reúne
+    // no raiz, na ordem das linhas.
+    for (int lr = 0; lr < bloco.n_linhas; lr++)
+    {
+        for (int c = 0; c < configuracao.C; c++)
+        {
+            long long i = (long long)lr * configuracao.C + c;
+            long long b = (long long)(lr + 1) * bloco.W + c + 1;
+            linhas[M_ESTADO][i] = bloco.estado_atual[b];
+            linhas[M_TEMPO][i] = bloco.tempo_atual[b];
+        }
+    }
+
+    MPI_Gatherv(linhas[M_ESTADO], bloco.n_linhas, tipo_linha,
                 floresta.estado_atual, contagens, deslocamentos, tipo_linha, RAIZ, comm);
-    MPI_Gatherv(bloco.tempo_atual, bloco.n_linhas, tipo_linha,
+    MPI_Gatherv(linhas[M_TEMPO], bloco.n_linhas, tipo_linha,
                 floresta.tempo_atual, contagens, deslocamentos, tipo_linha, RAIZ, comm);
+
+    free(linhas[M_ESTADO]);
+    free(linhas[M_TEMPO]);
 
     if (rank == RAIZ)
     {
